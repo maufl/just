@@ -99,19 +99,6 @@ _just() {
             curcontext="${curcontext%:*}-${words[2]}:"
 
             local lastarg=${words[${#words}]}
-            local recipe
-
-            local cmds; cmds=(
-                ${(s: :)$(_call_program commands just --summary)}
-            )
-
-            # Find first recipe name
-            for ((i = 2; i < $#words; i++ )) do
-                if [[ ${cmds[(I)${words[i]}]} -gt 0 ]]; then
-                    recipe=${words[i]}
-                    break
-                fi
-            done
 
             if [[ $lastarg = */* ]]; then
                 # Arguments contain slash would be recognised as a file
@@ -119,13 +106,66 @@ _just() {
             elif [[ $lastarg = *=* ]]; then
                 # Arguments contain equal would be recognised as a variable
                 _message "value"
-            elif [[ $recipe ]]; then
-                # Show usage message
-                _message "`just --show $recipe`"
-                # Or complete with other commands
-                #_arguments -s -S $common '*:: :_just_commands'
             else
-                _arguments -s -S $common '*:: :_just_commands'
+                # Get all recipes as an array, splitting on spaces
+                # e.g. "mod1::recipe1 mod1::recipe2 recipe3" → (mod1::recipe1 mod1::recipe2 recipe3)
+                local -a all_recipes
+                all_recipes=(${(s: :)$(_call_program commands just --summary)})
+
+                # Collect positional args typed so far (skipping flags like --dry-run)
+                # words[1] is "just", so start at i=2
+                local -a path_parts
+                for ((i = 2; i < $#words; i++)); do
+                    [[ ${words[i]} == -* ]] && continue
+                    path_parts+=("${words[i]}")
+                done
+                # Join with :: to build the module path
+                # e.g. words=(just mod1) → path_parts=(mod1) → module_path="mod1"
+                # e.g. words=(just mod1 sub1) → path_parts=(mod1 sub1) → module_path="mod1::sub1"
+                local module_path="${(j/::/)path_parts}"
+
+                # Check if the accumulated path matches a complete recipe
+                local is_recipe=0
+                for r in $all_recipes; do
+                    [[ $r == $module_path ]] && { is_recipe=1; break; }
+                done
+
+                if (( is_recipe )); then
+                    # Path is a complete recipe, show its usage info
+                    _message "$(just --show $module_path 2>/dev/null)"
+                else
+                    # Path is a module (or empty), complete recipes/submodules at this level
+                    # e.g. module_path="mod1" → prefix="mod1::", filters to mod1::recipe1 etc.
+                    local prefix=""
+                    (( ${#path_parts} > 0 )) && prefix="${module_path}::"
+
+                    local -a commands modules
+                    local -A seen_modules
+                    for recipe in $all_recipes; do
+                        # Skip recipes not under this module
+                        if [[ -n $prefix ]]; then
+                            [[ $recipe == ${prefix}* ]] || continue
+                            # Strip prefix: "mod1::recipe1" → "recipe1"
+                            local rest=${recipe#$prefix}
+                        else
+                            local rest=$recipe
+                        fi
+                        if [[ $rest == *::* ]]; then
+                            # Still contains :: → nested submodule, extract its name
+                            local mod_name=${rest%%::*}
+                            if [[ -z ${seen_modules[$mod_name]} ]]; then
+                                seen_modules[$mod_name]=1
+                                modules+=("${mod_name}:module")
+                            fi
+                        else
+                            # Leaf recipe, offer as completion
+                            commands+=("$rest")
+                        fi
+                    done
+
+                    _describe -t commands 'just commands' commands
+                    _describe -t modules 'just modules' modules
+                fi
             fi
         ;;
     esac
@@ -141,9 +181,29 @@ _just_commands() {
     local variables; variables=(
         ${(s: :)$(_call_program commands just --variables)}
     )
-    local commands; commands=(
-        ${${${(M)"${(f)$(_call_program commands just --list)}":#    *}/ ##/}/ ##/:Args: }
-    )
+
+    # Get all recipes with full module paths (using :: separator)
+    # e.g. (mod1::recipe1 mod1::recipe2 recipe3)
+    local -a all_recipes
+    all_recipes=(${(s: :)$(_call_program commands just --summary)})
+
+    # Separate into root-level recipes and top-level module names
+    local -a commands modules
+    local -A seen_modules        # associative array to deduplicate module names
+    for recipe in $all_recipes; do
+        if [[ $recipe == *::* ]]; then
+            # Contains :: → inside a module. Extract top-level module name.
+            # e.g. "mod1::recipe1" → "mod1"
+            local mod_name=${recipe%%::*}
+            if [[ -z ${seen_modules[$mod_name]} ]]; then
+                seen_modules[$mod_name]=1
+                modules+=("${mod_name}:module")   # "name:description" format for _describe
+            fi
+        else
+            # No :: → root-level recipe
+            commands+=("$recipe")
+        fi
+    done
 
     if compset -P '*='; then
         case "${${words[-1]%=*}#*=}" in
@@ -152,6 +212,7 @@ _just_commands() {
     else
         _describe -t variables 'variables' variables -qS "=" && ret=0
         _describe -t commands 'just commands' commands "$@"
+        _describe -t modules 'just modules' modules "$@"
     fi
 
 }
